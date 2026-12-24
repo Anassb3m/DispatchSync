@@ -1,0 +1,75 @@
+openapi: 3.1.0
+info:
+  title: DispatchSync webhook
+  version: 1.0.0
+  description: Synthetic field-service to accounting integration. No real customer data.
+paths:
+  /webhooks/dispatch:
+    post:
+      summary: Durably accept a signed work-order completion
+      description: >
+        Send JSON as exact UTF-8 bytes. X-Dispatch-Timestamp is a 10-digit
+        Unix timestamp in seconds. X-Dispatch-Signature is sha256=
+        followed by lowercase hex HMAC-SHA256 of timestamp + "." + raw body,
+        using the separately exchanged secret. Freshness tolerance is ±300 seconds;
+        body maximum is 16,384 bytes. A producer must use one stable UUID and
+        preserve the exact body for a retry. Acceptance does not mean accounting succeeded.
+      parameters:
+        - in: header
+          name: X-Dispatch-Timestamp
+          required: true
+          schema: { type: string, pattern: '^[0-9]{10}$' }
+        - in: header
+          name: X-Dispatch-Signature
+          required: true
+          schema: { type: string, pattern: '^sha256=[a-f0-9]{64}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [event_id, type, work_order_id, customer_ref, completed_at, currency, total_minor]
+              properties:
+                event_id: { type: string, format: uuid, description: lowercase UUID }
+                type: { type: string, const: work_order.completed }
+                work_order_id: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$' }
+                customer_ref: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$' }
+                completed_at: { type: string, pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$', description: UTC timestamp with seconds }
+                currency: { type: string, enum: [MAD, EUR, USD] }
+                total_minor: { type: integer, minimum: 0, maximum: 1000000000 }
+            example:
+              event_id: 75edc36b-6214-4af7-bbc5-ed60866d55ee
+              type: work_order.completed
+              work_order_id: DEMO-WO-001
+              customer_ref: DEMO-CUSTOMER
+              completed_at: '2026-12-24T14:00:00Z'
+              currency: EUR
+              total_minor: 12500
+      responses:
+        '202':
+          description: New event durably queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Admission' }
+        '200':
+          description: Identical raw-body retry; no second job
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Admission' }
+        '400': { description: Malformed signed JSON }
+        '401': { description: Invalid signature or stale timestamp }
+        '409': { description: Event ID reused with different raw body; original event unchanged }
+        '413': { description: Body exceeds 16 KiB }
+        '415': { description: JSON content type required }
+        '422': { description: Payload violates schema }
+        '503': { description: Receiver configuration unavailable }
+components:
+  schemas:
+    Admission:
+      type: object
+      required: [status, event_id]
+      properties:
+        status: { type: string, enum: [accepted, duplicate] }
+        event_id: { type: string, format: uuid }
